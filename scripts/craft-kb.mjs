@@ -183,7 +183,7 @@ function checklistLines(c) {
     .filter((l) => /^\s*(?:[-*]\s+|\d+\.\s+)/.test(l) && !/^\s{2,}/.test(l))
     .map((l) => l.replace(/^\s*(?:[-*]\s+(?:\[[ x]\]\s+)?|\d+\.\s+)/, '').trim())
     .filter(Boolean);
-  const must = items.filter((l) => l.includes('【必须】'));
+  const must = c.meta?.strength === '逐条' ? items.filter((l) => l.includes('【必须】')) : [];
   return must.length ? must : items;
 }
 
@@ -222,7 +222,7 @@ function cmdIndex() {
   const ck = [
     '# 第一层检查清单（脚本自动生成，请勿手改）',
     '',
-    `> 更新：${today()}。供开发、应用工坊、质检等 Bot 引用。按项目规模取「适用起点 ≤ 项目等级」的卡片；有【必须】标记的卡片只列【必须】条目。`,
+    `> 更新：${today()}。供开发、应用工坊、质检等 Bot 引用。按项目规模取「适用起点 ≤ 项目等级」的卡片；强度为「逐条」的卡片只列【必须】条目，其余卡片列全部要点。`,
     '',
   ];
   for (const track of Object.keys(TRACKS)) {
