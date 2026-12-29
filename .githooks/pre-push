@@ -1,0 +1,3 @@
+#!/bin/sh
+# 推送前自动脱敏扫描：命中敏感词或疑似密钥就拒绝推送
+node scripts/craft-kb.mjs scan || { echo "脱敏扫描未通过，已拒绝推送。先处理上面列出的命中项。"; exit 1; }

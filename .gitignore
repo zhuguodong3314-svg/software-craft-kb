@@ -1,0 +1,5 @@
+# 本地专用，不同步到 GitHub
+*.local.*
+inbox/
+private/
+node_modules/
