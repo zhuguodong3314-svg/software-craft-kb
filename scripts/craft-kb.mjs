@@ -7,12 +7,17 @@
  *   node scripts/craft-kb.mjs scan                        同步前脱敏扫描（敏感词 + 密钥），命中则退出码 1
  *   node scripts/craft-kb.mjs select --tier S2 [--tags 网页,AI] [--track 产品工程|AI协作]
  *                                                         按项目规模与类型列出启动包应带的卡片
- *   node scripts/craft-kb.mjs harvest 别名=项目目录 ...    从项目的 DECISIONS / ERROR_LOG 提名尚未入库的候选到 inbox/
+ *   node scripts/craft-kb.mjs harvest [--auto | 别名=项目目录 ...]
+ *                                                         从项目 DECISIONS / ERROR_LOG 提名未入库且未忽略的候选到 inbox/
+ *   node scripts/craft-kb.mjs ignore <条目 ... | --all-harvested [--except ID,ID]> [--reason 说明]
+ *                                                         把已看过并决定跳过的项目条目记入 inbox/harvest-ignored.txt，避免重复提醒
+ *   node scripts/craft-kb.mjs weekly                      每周只读体检与巡检汇总（不改正式卡片、不推送）
  *   node scripts/craft-kb.mjs pending                     列出待本人确认的卡片
  *   node scripts/craft-kb.mjs confirm <ID ...>            把指定卡片标记为「已确认」
  *   node scripts/craft-kb.mjs confirm --source 本人资料导入  按出处批量确认
  *   node scripts/craft-kb.mjs confirm --all [--except ID,ID]  全部确认，可排除个别卡片
  */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -248,12 +253,11 @@ function maskWord(w) {
   return `${w[0]}${'*'.repeat(w.length - 2)}${w[w.length - 1]}`;
 }
 
-function cmdScan() {
+function runScan() {
   const wordFile = path.join(ROOT, 'scripts', 'sensitive-words.local.txt');
   const words = fs.existsSync(wordFile)
     ? fs.readFileSync(wordFile, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('#'))
     : [];
-  if (!words.length) console.log('[提醒] 没有找到 scripts/sensitive-words.local.txt，本次只扫描密钥。');
   const hits = [];
   for (const file of walkFiles(ROOT)) {
     const rel = path.relative(ROOT, file).replace(/\\/g, '/');
@@ -267,12 +271,18 @@ function cmdScan() {
       }
     });
   }
-  if (hits.length) {
-    console.log(`脱敏扫描未通过：${hits.length} 处`);
-    for (const h of hits) console.log(`  ${h}`);
+  return { ok: hits.length === 0, hits, wordCount: words.length, hasWordFile: words.length > 0 };
+}
+
+function cmdScan() {
+  const r = runScan();
+  if (!r.hasWordFile) console.log('[提醒] 没有找到 scripts/sensitive-words.local.txt，本次只扫描密钥。');
+  if (!r.ok) {
+    console.log(`脱敏扫描未通过：${r.hits.length} 处`);
+    for (const h of r.hits) console.log(`  ${h}`);
     process.exit(1);
   }
-  console.log(`脱敏扫描通过（敏感词 ${words.length} 个、密钥规则 ${SECRET_RES.length} 条）。`);
+  console.log(`脱敏扫描通过（敏感词 ${r.wordCount} 个、密钥规则 ${SECRET_RES.length} 条）。`);
 }
 
 function argValue(args, key) {
@@ -328,41 +338,252 @@ function findFilesNamed(dir, names, depth = 0, out = []) {
   return out;
 }
 
-function cmdHarvest(args) {
-  const specs = args.filter((a) => a.includes('='));
-  if (!specs.length) {
-    console.log('用法：node scripts/craft-kb.mjs harvest 别名=项目目录 [别名=项目目录 ...]');
-    process.exit(1);
+function ignoredFilePath() {
+  return path.join(ROOT, 'inbox', 'harvest-ignored.txt');
+}
+
+function loadIgnoredKeys() {
+  const file = ignoredFilePath();
+  const keys = new Set();
+  if (!fs.existsSync(file)) return keys;
+  for (const raw of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const key = raw.split('#')[0].trim();
+    if (key) keys.add(key);
   }
+  return keys;
+}
+
+function resolveAutoProjects() {
+  const cfgFile = path.join(ROOT, 'scripts', 'harvest-projects.local.json');
+  const cfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
+  const projectsRoot = cfg.projectsRoot ? path.resolve(cfg.projectsRoot) : path.resolve(ROOT, '../..');
+  const aliases = cfg.aliases || {};
+  const skipDirs = new Set(cfg.skipDirs || ['Home']);
+  const found = [];
+  const seenDirs = new Set();
+  const pushIfHasLogs = (alias, dir) => {
+    const abs = path.resolve(dir);
+    if (seenDirs.has(abs) || !fs.existsSync(abs)) return;
+    if (!findFilesNamed(abs, ['DECISIONS.md', 'ERROR_LOG.md']).length) return;
+    seenDirs.add(abs);
+    found.push({ alias, dir: abs });
+  };
+  if (fs.existsSync(projectsRoot)) {
+    for (const ent of fs.readdirSync(projectsRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!ent.isDirectory() || ent.name.startsWith('.') || skipDirs.has(ent.name)) continue;
+      pushIfHasLogs(aliases[ent.name] || ent.name, path.join(projectsRoot, ent.name));
+    }
+  }
+  for (const extra of cfg.extraProjects || []) {
+    if (extra?.alias && extra?.dir) pushIfHasLogs(extra.alias, extra.dir);
+  }
+  return found;
+}
+
+function runHarvest(projects) {
   const extra = ['演变记录.md', '灵感池.md']
     .map((f) => path.join(ROOT, LAYER_DIRS.L3, f))
     .filter((f) => fs.existsSync(f))
     .map((f) => fs.readFileSync(f, 'utf8'));
   const referenced = [...loadCards().map((c) => c.text), ...extra].join('\n');
-  const out = [`# 候选提名（${today()}）`, '', '> 以下项目决定与错误记录尚未被任何卡片引用。只是提名：值得跨项目复用的才提炼成卡片，纯项目内的事实可以忽略。', ''];
+  const ignored = loadIgnoredKeys();
+  const out = [
+    `# 候选提名（${today()}）`,
+    '',
+    `> 以下项目决定与错误记录尚未被任何卡片引用，也未在忽略清单（已忽略 ${ignored.size} 条）中。只是提名：值得跨项目复用的才提炼成卡片，纯项目内的事实可记入忽略清单。`,
+    '',
+  ];
   let total = 0;
-  for (const spec of specs) {
-    const eq = spec.indexOf('=');
-    const alias = spec.slice(0, eq);
-    const dir = spec.slice(eq + 1);
+  let skippedIgnored = 0;
+  const byProject = [];
+  for (const { alias, dir } of projects) {
     const items = [];
     for (const f of findFilesNamed(dir, ['DECISIONS.md'])) {
       for (const m of fs.readFileSync(f, 'utf8').matchAll(/^###\s*(DEC-\d+)\s*[｜|]\s*(.+)$/gm)) {
-        if (!referenced.includes(`${alias} ${m[1]}`)) items.push(`- [ ] ${alias} ${m[1]}｜${m[2].trim()}`);
+        const key = `${alias} ${m[1]}`;
+        if (referenced.includes(key)) continue;
+        if (ignored.has(key)) {
+          skippedIgnored += 1;
+          continue;
+        }
+        items.push({ key, line: `- [ ] ${key}｜${m[2].trim()}` });
       }
     }
     for (const f of findFilesNamed(dir, ['ERROR_LOG.md'])) {
       for (const m of fs.readFileSync(f, 'utf8').matchAll(/^\|\s*\*\*(ERR-\d+)\*\*\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|/gm)) {
-        if (!referenced.includes(`${alias} ${m[1]}`)) items.push(`- [ ] ${alias} ${m[1]}（${m[2]} · 出现 ${m[3]} 次）${m[4].slice(0, 80)}`);
+        const key = `${alias} ${m[1]}`;
+        if (referenced.includes(key)) continue;
+        if (ignored.has(key)) {
+          skippedIgnored += 1;
+          continue;
+        }
+        items.push({ key, line: `- [ ] ${key}（${m[2]} · 出现 ${m[3]} 次）${m[4].slice(0, 80)}` });
       }
     }
-    out.push(`## ${alias}（${items.length}）`, '', ...(items.length ? items : ['（全部已被卡片引用）']), '');
+    out.push(`## ${alias}（${items.length}）`, '', ...(items.length ? items.map((x) => x.line) : ['（无新增未处理条目）']), '');
+    byProject.push({ alias, dir, items });
     total += items.length;
   }
   fs.mkdirSync(path.join(ROOT, 'inbox'), { recursive: true });
   const file = path.join(ROOT, 'inbox', `harvest-${today()}.md`);
   fs.writeFileSync(file, out.join('\n'), 'utf8');
-  console.log(`已提名 ${total} 条候选 → ${path.relative(ROOT, file)}`);
+  return { total, skippedIgnored, byProject, file, rel: path.relative(ROOT, file).replace(/\\/g, '/') };
+}
+
+function cmdHarvest(args) {
+  const specs = args.filter((a) => a.includes('='));
+  const projects = specs.length
+    ? specs.map((spec) => {
+        const eq = spec.indexOf('=');
+        return { alias: spec.slice(0, eq), dir: spec.slice(eq + 1) };
+      })
+    : resolveAutoProjects();
+  if (!projects.length) {
+    console.log('未发现可扫描项目（可用 node scripts/craft-kb.mjs harvest 别名=项目目录 指定）。');
+    process.exit(1);
+  }
+  const r = runHarvest(projects);
+  console.log(`已扫描 ${projects.length} 个项目，提名 ${r.total} 条新候选（已自动跳过忽略清单 ${r.skippedIgnored} 条）→ ${r.rel}`);
+}
+
+function latestHarvestFile() {
+  const dir = path.join(ROOT, 'inbox');
+  if (!fs.existsSync(dir)) return null;
+  const files = fs.readdirSync(dir).filter((f) => /^harvest-\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort();
+  return files.length ? path.join(dir, files[files.length - 1]) : null;
+}
+
+function cmdIgnore(args) {
+  const reason = argValue(args, '--reason') || '非跨项目通用，已跳过';
+  const except = new Set((argValue(args, '--except') || '').split(/[,，]/).map((s) => s.trim()).filter(Boolean));
+  const allHarvested = args.includes('--all-harvested');
+  let targets = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--reason' && args[i - 1] !== '--except');
+  if (allHarvested) {
+    const latest = latestHarvestFile();
+    if (!latest) {
+      console.log('inbox/ 中没有找到 harvest-*.md 文件。');
+      process.exit(1);
+    }
+    const keys = [];
+    for (const m of fs.readFileSync(latest, 'utf8').matchAll(/^- \[ \]\s+([^\s｜（]+?\s+(?:DEC|ERR)-\d+)/gm)) {
+      keys.push(m[1].trim());
+    }
+    targets = [...new Set([...targets, ...keys])];
+  }
+  targets = targets.map((s) => s.trim()).filter((k) => k && !except.has(k));
+  const existing = loadIgnoredKeys();
+  const toAdd = targets.filter((k) => !existing.has(k));
+  fs.mkdirSync(path.join(ROOT, 'inbox'), { recursive: true });
+  const file = ignoredFilePath();
+  if (!fs.existsSync(file)) {
+    fs.writeFileSync(file, '# 已看过并决定跳过（不入思想库）的项目条目，仅本地保留，不同步 GitHub\n', 'utf8');
+  }
+  if (toAdd.length) {
+    const lines = toAdd.map((k) => `${k} # ${today()} ${reason}`).join('\n') + '\n';
+    fs.appendFileSync(file, lines, 'utf8');
+  }
+  console.log(`已新增忽略 ${toAdd.length} 条（累计忽略 ${existing.size + toAdd.length} 条）→ inbox/harvest-ignored.txt`);
+}
+
+function isoWeekNumber(d = new Date()) {
+  const date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const dayNum = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  return Math.ceil((((date - yearStart) / 86400000) + 1) / 7);
+}
+
+function gitSummary() {
+  try {
+    const raw = execFileSync('git', ['-C', ROOT, 'status', '-sb'], { encoding: 'utf8' }).trim();
+    const lines = raw.split(/\r?\n/).filter(Boolean);
+    const branch = lines[0] || '';
+    const dirty = lines.slice(1);
+    const ahead = /\[ahead\s+(\d+)/.exec(branch)?.[1] || '0';
+    return { ok: true, branch, dirtyCount: dirty.length, ahead: Number(ahead), dirty };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+function listInboxCandidates() {
+  const dir = path.join(ROOT, 'inbox');
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => f.startsWith('候选-') && f.endsWith('.md'))
+    .sort()
+    .map((f) => {
+      const full = path.join(dir, f);
+      const fm = parseFrontMatter(fs.readFileSync(full, 'utf8'));
+      return {
+        file: `inbox/${f}`,
+        title: fm?.meta?.title || f.replace(/\.md$/, ''),
+        layer: fm?.meta?.layer || '待定',
+        track: fm?.meta?.track || '待定',
+        source: fm?.meta?.source || '待定',
+      };
+    });
+}
+
+function pickWeeklyInspiration() {
+  const file = path.join(ROOT, LAYER_DIRS.L3, '灵感池.md');
+  if (!fs.existsSync(file)) return null;
+  const open = [];
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\|\s*(S-\d+)\s*\|\s*(.+?)\s*\|\s*(.+?)\s*\|\s*待你补充\s*\|$/);
+    if (m) open.push({ id: m[1], question: m[2] });
+  }
+  if (!open.length) return null;
+  return { picked: open[isoWeekNumber() % open.length], openCount: open.length };
+}
+
+function cmdWeekly() {
+  const cards = loadCards();
+  const val = validate(cards);
+  const scan = runScan();
+  const git = gitSummary();
+  const projects = resolveAutoProjects();
+  const harv = projects.length ? runHarvest(projects) : { total: 0, skippedIgnored: 0, byProject: [], rel: '' };
+  const candidates = listInboxCandidates();
+  const pendingCards = cards.filter((c) => c.meta?.confirmed === '待确认');
+  const insp = pickWeeklyInspiration();
+
+  const out = [
+    `# 思想库每周只读巡检快照（${today()}）`,
+    '',
+    '## 1. 仓库健康与同步状态',
+    `- 正式卡片：${val.total} 张（待确认 ${val.pending} 张 · 校验错误 ${val.errors.length} · 提醒 ${val.warnings.length}）`,
+    `- 脱敏扫描：${scan.ok ? `通过（敏感词 ${scan.wordCount} 个、密钥规则 ${SECRET_RES.length} 条）` : `未通过（${scan.hits.length} 处命中）`}`,
+    git.ok
+      ? `- Git 同步：${git.dirtyCount === 0 && git.ahead === 0 ? '已与 GitHub 同步' : `本地未提交 ${git.dirtyCount} 项，待推送 ${git.ahead} 个提交`}`
+      : `- Git 同步：无法检测（${git.error}）`,
+    '',
+    `## 2. 收件箱未决候选（${candidates.length}）`,
+    ...(candidates.length
+      ? candidates.map((c, i) => `${i + 1}. ${c.title}（建议 ${c.layer}/${c.track} · ${c.source}）→ ${c.file}`)
+      : ['（无）']),
+    '',
+    `## 3. 待确认正式卡片（${pendingCards.length}）`,
+    ...(pendingCards.length
+      ? pendingCards.map((c) => `- ${c.meta.id} ${c.meta.title}（${c.meta.source}）→ ${c.rel}`)
+      : ['（无）']),
+    '',
+    `## 4. 跨项目新发现未处理条目（${harv.total}，已自动跳过忽略清单 ${harv.skippedIgnored} 条）`,
+  ];
+  if (!projects.length) {
+    out.push('（未发现包含 DECISIONS.md 或 ERROR_LOG.md 的项目目录）');
+  } else {
+    for (const p of harv.byProject) {
+      out.push(`### ${p.alias}（${p.items.length}）`);
+      out.push(...(p.items.length ? p.items.map((x) => x.line) : ['（无新增）']));
+    }
+    if (harv.rel) out.push('', `完整清单已落盘：${harv.rel}`);
+  }
+  out.push('', '## 5. 本周灵感池顺手 1 题（可选）');
+  if (insp) out.push(`- ${insp.picked.id}：${insp.picked.question}（灵感池共 ${insp.openCount} 题待补）`);
+  else out.push('（灵感池已全部清空）');
+  console.log(out.join('\n'));
 }
 
 function cmdPending() {
@@ -392,9 +613,19 @@ function cmdConfirm(args) {
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
-const table = { index: cmdIndex, validate: cmdValidate, scan: cmdScan, select: () => cmdSelect(rest), harvest: () => cmdHarvest(rest), pending: cmdPending, confirm: () => cmdConfirm(rest) };
+const table = {
+  index: cmdIndex,
+  validate: cmdValidate,
+  scan: cmdScan,
+  select: () => cmdSelect(rest),
+  harvest: () => cmdHarvest(rest),
+  ignore: () => cmdIgnore(rest),
+  weekly: cmdWeekly,
+  pending: cmdPending,
+  confirm: () => cmdConfirm(rest),
+};
 if (!table[cmd]) {
-  console.log('可用命令：index | validate | scan | select | harvest | pending | confirm（详见文件开头说明）');
+  console.log('可用命令：index | validate | scan | select | harvest | ignore | weekly | pending | confirm（详见文件开头说明）');
   process.exit(cmd ? 1 : 0);
 }
 table[cmd]();

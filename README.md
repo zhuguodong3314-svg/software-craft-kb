@@ -61,7 +61,7 @@ inbox/         候选与投递（只在本地，不同步）
 ## 4. 运转规则
 
 1. **投递**：在任何对话里说「记到思想库：……」，AI 把内容整理成候选放进 `inbox/`，告诉我建议放哪层哪个板块、是新增还是取代旧卡。我说「存」才正式入库。
-2. **提名**：定期运行 `harvest`，从各项目的决定记录、错误记录里找出还没被任何卡片引用的条目，作为候选交给我判断。
+2. **每周自动集中巡检与确认**：定时任务每周五自动运行 `weekly`，扫描所有项目的决定记录与错误记录、未决候选、待确认卡片、脱敏状态与 Git 同步状态，剔除纯项目细节后浓缩成编号清单推到 `CraftMind` 聊天窗（同步写入 `inbox/weekly-digest-latest.md`）。你只需回复一句（例如「存 1、3，其余跳过」）：确认的正式入库并同步 GitHub，跳过的自动写入 `inbox/harvest-ignored.txt`，后续每周不再重复打扰。
 3. **晋升与降级**：AI 只能提名晋升，而且必须附证据，由我拍板。规则过时了就标「已废止」，被新想法替代了就标「已取代」并指向新卡。旧卡不删除。
 4. **冲突优先级**：第一层的安全和数据红线 > 项目自身的约束 > 第一层其他规则 > 第二层 > 第三层。
 5. **项目豁免**：某条规则在某个项目里不适用，写进那个项目的决定记录，注明理由和到期时间，不改思想库。
@@ -80,7 +80,10 @@ node scripts/craft-kb.mjs pending                             # 看还有哪些�
 node scripts/craft-kb.mjs confirm L1-P-001 L3-C-002           # 确认指定卡片
 node scripts/craft-kb.mjs confirm --source 本人资料导入        # 按出处批量确认
 node scripts/craft-kb.mjs select --tier S2 --tags 网页,AI      # 开新项目时选卡
-node scripts/craft-kb.mjs harvest ME-OS=<项目目录>              # 从项目文档提名候选
+node scripts/craft-kb.mjs harvest --auto                      # 自动扫描工作区所有项目提名未处理候选
+node scripts/craft-kb.mjs harvest ME-OS=<项目目录>              # 指定项目目录提名候选
+node scripts/craft-kb.mjs ignore --all-harvested --except "..." # 将已跳过条目记入本地忽略清单（防重复提醒）
+node scripts/craft-kb.mjs weekly                              # 每周只读巡检汇总（不改正式卡片、不推送）
 node scripts/craft-kb.mjs scan                                # 同步前脱敏扫描
 ```
 
