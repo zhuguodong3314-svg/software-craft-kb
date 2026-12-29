@@ -11,6 +11,7 @@
  *   node scripts/craft-kb.mjs pending                     列出待本人确认的卡片
  *   node scripts/craft-kb.mjs confirm <ID ...>            把指定卡片标记为「已确认」
  *   node scripts/craft-kb.mjs confirm --source 本人资料导入  按出处批量确认
+ *   node scripts/craft-kb.mjs confirm --all [--except ID,ID]  全部确认，可排除个别卡片
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -372,8 +373,16 @@ function cmdPending() {
 
 function cmdConfirm(args) {
   const source = argValue(args, '--source');
-  const ids = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--source');
-  const targets = loadCards().filter((c) => c.meta && c.meta.confirmed === '待确认' && (ids.includes(c.meta.id) || (source && c.meta.source === source)));
+  const all = args.includes('--all');
+  const except = (argValue(args, '--except') || '').split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+  const ids = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--source' && args[i - 1] !== '--except');
+  const targets = loadCards().filter(
+    (c) =>
+      c.meta &&
+      c.meta.confirmed === '待确认' &&
+      !except.includes(c.meta.id) &&
+      (all || ids.includes(c.meta.id) || (source && c.meta.source === source)),
+  );
   for (const c of targets) {
     const next = c.text.replace(/^confirmed:\s*待确认\s*$/m, 'confirmed: 已确认').replace(/^updated:.*$/m, `updated: ${today()}`);
     fs.writeFileSync(c.file, next, 'utf8');
