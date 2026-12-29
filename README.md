@@ -1,6 +1,6 @@
 # 软件构建思想库
 
-一套面向 **AI 编程时代** 的「软件避坑底盘 + AI 协作规矩」——把真实项目里踩过的 750+ 坑和好做法拆成 **52 张可按规模裁剪的卡片**，直接喂给 AI 编程工具（Cursor / Claude / Codex / Orca / Antigravity 等），专门治 **「AI 做 Demo 很快，一给真用/多人用就翻车」**。
+一套面向 **AI 编程时代** 的「软件避坑底盘 + AI 协作规矩」——把真实项目里踩过的 750+ 坑和好做法拆成 **53 张可按规模裁剪的卡片**，直接喂给 AI 编程工具（Cursor / Claude / Codex / Orca / Antigravity 等），专门治 **「AI 做 Demo 很快，一给真用/多人用就翻车」**。
 
 - 卡片总览见 [INDEX.md](INDEX.md)（脚本自动生成）；快速底线检查清单见 [exports/L1-checklist.md](exports/L1-checklist.md)。
 - 维护方式：本地这份为准，只有通过脱敏扫描的内容才同步到 GitHub。
